@@ -142,6 +142,7 @@ fun AssistantApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     var contacts by remember { mutableStateOf<List<ContactItem>>(emptyList()) }
     var messages by remember { mutableStateOf<List<ScoredSms>>(emptyList()) }
+    var emails by remember { mutableStateOf<List<ScoredEmail>>(emptyList()) }
     var events by remember { mutableStateOf<List<CalendarEventItem>>(emptyList()) }
     var tasks by remember { mutableStateOf(memory.loadTasks()) }
     var notes by remember { mutableStateOf(memory.loadNotes()) }
@@ -156,6 +157,23 @@ fun AssistantApp(
     var statusLog by remember { mutableStateOf("Requesting phone permissions...") }
     var commandInput by remember { mutableStateOf("") }
     var geminiKey by remember { mutableStateOf(memory.getGeminiApiKey()) }
+    val savedGmail = remember { memory.getGmailCredentials() }
+    var gmailAddress by remember { mutableStateOf(savedGmail.first) }
+    var gmailAppPassword by remember { mutableStateOf(savedGmail.second) }
+
+    fun syncEmails() {
+        if (gmailAddress.isBlank() || gmailAppPassword.isBlank()) return
+        scope.launch {
+            val res = GmailClient.fetchInbox(gmailAddress, gmailAppPassword)
+            res.onSuccess { list ->
+                emails = list
+                val imp = list.count { it.score >= 40 }
+                statusLog = "Synced ${list.size} emails ($imp important)."
+            }.onFailure { err ->
+                statusLog = "Mail sync error: ${err.message}"
+            }
+        }
+    }
 
     fun syncAll() {
         val syncedContacts = repo.syncContacts()
@@ -166,21 +184,245 @@ fun AssistantApp(
         events = syncedEvents
         storageGranted = repo.hasAllFilesAccess()
         if (storageGranted) files = repo.listStorageFiles(currentDir)
+        syncEmails()
         val urgentCount = syncedMessages.count { it.score >= 40 }
         statusLog = "Synced ${syncedContacts.size} contacts, ${syncedMessages.size} SMS ($urgentCount important), ${syncedEvents.size} events."
     }
 
     fun buildBriefingSummary(): String {
-        val urgent = messages.filter { it.score >= 40 }.take(3)
+        val urgentSms = messages.filter { it.score >= 40 }.size
+        val urgentMail = emails.filter { it.score >= 40 }.size
         val openTasks = tasks.filter { !it.done }
         val nextEvent = events.firstOrNull()
         val timeFmt = SimpleDateFormat("h:mm a", Locale.getDefault())
         return buildString {
-            append("You have ${urgent.size} important message(s)")
+            append("You have $urgentMail important email(s) and $urgentSms important SMS")
             if (nextEvent != null) {
                 append(", next event '${nextEvent.title}' at ${timeFmt.format(Date(nextEvent.startMillis))}")
             }
             append(", ${openTasks.size} open task(s), and ${health.buildHealthSummary(stepsToday)}")
+        }
+    }
+
+    fun handleCommand(raw: String) {
+        if (raw.isBlank()) return
+        statusLog = "Processing: $raw..."
+        scope.launch {
+            val action = VoiceCommandEngine.parseSmart(
+                rawText = raw,
+                geminiApiKey = geminiKey,
+                contactNames = contacts.map { it.name },
+                medNames = medications.map { it.name }
+            )
+            when (action) {
+                is ParsedVoiceAction.CheckImportantEmails -> {
+                    selectedTab = 1
+                    if (gmailAddress.isBlank() || gmailAppPassword.isBlank()) {
+                        statusLog = "Connect your Gmail in the Mail tab first."
+                    } else {
+                        val res = GmailClient.fetchInbox(gmailAddress, gmailAppPassword)
+                        res.onSuccess { list ->
+                            emails = list
+                            val top = list.filter { it.score >= 40 }.take(3)
+                            statusLog = if (top.isEmpty()) "No important emails found."
+                            else "You have ${top.size} important emails. Top: '${top.first().email.subject}' from ${top.first().email.from}."
+                        }.onFailure { statusLog = "Mail error: ${it.message}" }
+                    }
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.EmailsFrom -> {
+                    selectedTab = 1
+                    val matched = emails.filter { it.email.from.contains(action.sender, true) }
+                    statusLog = if (matched.isEmpty()) "No recent emails found from ${action.sender}."
+                    else "Found ${matched.size} email(s) from ${action.sender}: ${matched.first().email.subject}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.LogWater -> {
+                    waterGlasses = health.addWaterGlass(1)
+                    selectedTab = 6
+                    statusLog = "Logged 1 glass of water ($waterGlasses/${health.getWaterGoal()} today)."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.AddMedication -> {
+                    medications = health.addMedication(action.name, "", action.timeLabel)
+                    selectedTab = 6
+                    statusLog = "Added medication reminder: ${action.name} at ${action.timeLabel}."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.MarkMedicationTaken -> {
+                    val (updated, medName) = health.markMedicationTakenByName(action.name)
+                    medications = updated
+                    selectedTab = 6
+                    statusLog = if (medName != null) "Marked $medName as taken today." else "No pending medication matched '${action.name}'."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.LogVitals -> {
+                    vitals = health.addVital(action.summary)
+                    selectedTab = 6
+                    statusLog = "Logged vital: ${action.summary}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.CheckHealth -> {
+                    selectedTab = 6
+                    statusLog = health.buildHealthSummary(stepsToday)
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.EmergencyCall -> {
+                    val (eName, ePhone) = emergencyPair
+                    if (ePhone.isBlank()) {
+                        selectedTab = 6
+                        statusLog = "No emergency contact saved yet. Add one in the Health tab."
+                    } else {
+                        repo.placeCall(ePhone)
+                        statusLog = "Calling emergency contact $eName ($ePhone)..."
+                    }
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.DailyBriefing -> {
+                    syncAll()
+                    selectedTab = 0
+                    statusLog = buildBriefingSummary()
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.CheckImportantMessages -> {
+                    syncAll()
+                    selectedTab = 2
+                    val top = messages.filter { it.score >= 40 }.take(3)
+                    statusLog = if (top.isEmpty()) "No important SMS messages found."
+                    else "Top important SMS from ${top.first().sms.senderName}: ${top.first().sms.body}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.CheckCalendar -> {
+                    events = deviceActions.getUpcomingEvents(48)
+                    selectedTab = 0
+                    statusLog = if (events.isEmpty()) "No upcoming calendar events in the next 48 hours."
+                    else "Next event: ${events.first().title} (${events.size} total upcoming)."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.ScheduleEvent -> {
+                    val startMs = deviceActions.nextHourTimestamp(action.hour24, action.minute, action.tomorrow)
+                    val ok = deviceActions.createQuickEvent(action.title, startMs)
+                    if (ok) events = deviceActions.getUpcomingEvents(48)
+                    selectedTab = 0
+                    statusLog = if (ok) "Scheduled '${action.title}'." else "Calendar write permission required."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.AddTask -> {
+                    tasks = memory.addTask(action.title)
+                    selectedTab = 0
+                    statusLog = "Added task: ${action.title}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.CompleteTask -> {
+                    val (updated, completedTitle) = memory.completeTaskByTitle(action.title)
+                    tasks = updated
+                    selectedTab = 0
+                    statusLog = if (completedTitle != null) "Completed task: $completedTitle" else "No open task matched '${action.title}'."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.RememberNote -> {
+                    notes = memory.addNote(action.text)
+                    selectedTab = 0
+                    statusLog = "Saved to memory: ${action.text}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.SetAlarm -> {
+                    val ok = deviceActions.setAlarm(action.hour24, action.minute)
+                    statusLog = if (ok) "Alarm set for ${action.hour24}:${"%02d".format(action.minute)}" else "Could not open alarm app."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.SetTimer -> {
+                    val ok = deviceActions.setTimer(action.seconds)
+                    statusLog = if (ok) "Timer started for ${action.seconds} seconds." else "Could not start timer."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.OpenApp -> {
+                    val ok = deviceActions.openAppByName(action.appName)
+                    statusLog = if (ok) "Opening ${action.appName}." else "App '${action.appName}' not found."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.SearchContacts -> {
+                    selectedTab = 3
+                    val hits = contacts.filter { it.name.contains(action.query, true) || it.phone.contains(action.query) }
+                    statusLog = if (hits.isEmpty()) "No contact matched ${action.query}." else "Found ${hits.first().name}: ${hits.first().phone}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.CallTarget -> {
+                    val match = contacts.firstOrNull { it.name.contains(action.target, true) }
+                    val phone = match?.phone ?: action.target
+                    repo.placeCall(phone)
+                    statusLog = "Calling ${match?.name ?: phone}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.SendSmsTo -> {
+                    val match = contacts.firstOrNull { it.name.contains(action.recipient, true) }
+                    if (match == null || match.phone.isBlank()) {
+                        statusLog = "No phone number found for ${action.recipient}"
+                    } else {
+                        val draft = MessageComposer.generate(match.name, action.description, "SMS", "Friendly", geminiKey)
+                        val ok = repo.sendSms(match.phone, draft.body)
+                        statusLog = if (ok) "Sent SMS to ${match.name}: ${draft.body}" else "SMS permission required."
+                    }
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.SendEmailTo -> {
+                    val match = contacts.firstOrNull { it.name.contains(action.recipient, true) }
+                    val toEmail = match?.email.orEmpty().ifBlank { action.recipient }
+                    val draft = MessageComposer.generate(match?.name ?: toEmail, action.description, "Email", "Professional", geminiKey)
+                    if (gmailAddress.isNotBlank() && gmailAppPassword.isNotBlank() && toEmail.contains("@")) {
+                        val res = GmailClient.sendEmail(gmailAddress, gmailAppPassword, toEmail, draft.subject, draft.body)
+                        statusLog = res.getOrElse { "SMTP send failed: ${it.message}" }
+                        onSpeak(statusLog)
+                    } else {
+                        repo.launchEmailIntent(toEmail, draft.subject, draft.body)
+                        statusLog = "Opened email draft to $toEmail"
+                    }
+                }
+                is ParsedVoiceAction.SearchFiles -> {
+                    val found = if (action.query.isBlank()) repo.listStorageFiles(currentDir) else repo.searchStorageFiles(action.query)
+                    files = found
+                    selectedTab = 5
+                    statusLog = "Found ${found.size} file(s) matching '${action.query}'."
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.ReadFile -> {
+                    val match = repo.searchStorageFiles(action.fileName, limit = 1).firstOrNull()
+                    selectedTab = 5
+                    statusLog = if (match != null) repo.readStorageFile(match.path, 500) else "File not found."
+                    onSpeak(statusLog.take(200))
+                }
+                is ParsedVoiceAction.WriteFile -> {
+                    val saved = repo.writeStorageFile(action.fileName, action.content)
+                    selectedTab = 5
+                    if (saved != null) {
+                        files = repo.listStorageFiles(currentDir)
+                        statusLog = "Saved file: ${saved.absolutePath}"
+                    } else {
+                        statusLog = "Grant All Files Access first."
+                    }
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.DeleteFile -> {
+                    val match = repo.searchStorageFiles(action.fileName, limit = 1).firstOrNull()
+                    val ok = match != null && repo.deleteStorageFile(match.path)
+                    selectedTab = 5
+                    if (ok) files = repo.listStorageFiles(currentDir)
+                    statusLog = if (ok) "Deleted ${match?.name}" else "Could not delete ${action.fileName}"
+                    onSpeak(statusLog)
+                }
+                is ParsedVoiceAction.AskAssistant -> {
+                    val ctx = buildString {
+                        appendLine(buildBriefingSummary())
+                        appendLine("Open tasks: ${tasks.filter { !it.done }.joinToString { it.title }}")
+                        appendLine("Notes: ${notes.joinToString { it.text }}")
+                        appendLine("Important emails: ${emails.take(3).joinToString(" | ") { "${it.email.from}: ${it.email.subject}" }}")
+                        appendLine("Important SMS: ${messages.take(3).joinToString(" | ") { "${it.sms.senderName}: ${it.sms.body}" }}")
+                    }
+                    val answer = MessageComposer.askGeminiWithContext(action.query, ctx, geminiKey)
+                    statusLog = answer
+                    onSpeak(answer.take(220))
+                }
+            }
         }
     }
 
@@ -200,173 +442,9 @@ fun AssistantApp(
 
     val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-        if (!spoken.isNullOrBlank()) commandInput = spoken
-    }
-
-    fun handleCommand(raw: String) {
-        if (raw.isBlank()) return
-        when (val action = VoiceCommandEngine.parse(raw)) {
-            is ParsedVoiceAction.LogWater -> {
-                waterGlasses = health.addWaterGlass(1)
-                statusLog = "Logged 1 glass of water ($waterGlasses/${health.getWaterGoal()} today)."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.AddMedication -> {
-                medications = health.addMedication(action.name, "", action.timeLabel)
-                selectedTab = 5
-                statusLog = "Added medication reminder: ${action.name} at ${action.timeLabel}."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.LogVitals -> {
-                vitals = health.addVital(action.summary)
-                selectedTab = 5
-                statusLog = "Logged vital: ${action.summary}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.CheckHealth -> {
-                selectedTab = 5
-                statusLog = health.buildHealthSummary(stepsToday)
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.EmergencyCall -> {
-                val (eName, ePhone) = emergencyPair
-                if (ePhone.isBlank()) {
-                    selectedTab = 5
-                    statusLog = "No emergency contact saved yet. Add one in the Health tab."
-                    onSpeak(statusLog)
-                } else {
-                    repo.placeCall(ePhone)
-                    statusLog = "Calling emergency contact $eName ($ePhone)..."
-                    onSpeak(statusLog)
-                }
-            }
-            is ParsedVoiceAction.DailyBriefing -> {
-                syncAll()
-                statusLog = buildBriefingSummary()
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.CheckImportantMessages -> {
-                syncAll()
-                val top = messages.filter { it.score >= 40 }.take(3)
-                statusLog = if (top.isEmpty()) "No important messages found."
-                else "Top important message from ${top.first().sms.senderName}: ${top.first().sms.body}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.CheckCalendar -> {
-                events = deviceActions.getUpcomingEvents(48)
-                statusLog = if (events.isEmpty()) "No upcoming calendar events in the next 48 hours."
-                else "Next event: ${events.first().title} (${events.size} total upcoming)."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.ScheduleEvent -> {
-                val startMs = deviceActions.nextHourTimestamp(action.hour24, action.minute, action.tomorrow)
-                val ok = deviceActions.createQuickEvent(action.title, startMs)
-                if (ok) events = deviceActions.getUpcomingEvents(48)
-                statusLog = if (ok) "Scheduled '${action.title}'." else "Calendar write permission required."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.AddTask -> {
-                tasks = memory.addTask(action.title)
-                statusLog = "Added task: ${action.title}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.RememberNote -> {
-                notes = memory.addNote(action.text)
-                statusLog = "Saved to memory: ${action.text}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.SetAlarm -> {
-                val ok = deviceActions.setAlarm(action.hour24, action.minute)
-                statusLog = if (ok) "Alarm set for ${action.hour24}:${"%02d".format(action.minute)}" else "Could not open alarm app."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.SetTimer -> {
-                val ok = deviceActions.setTimer(action.seconds)
-                statusLog = if (ok) "Timer started for ${action.seconds} seconds." else "Could not start timer."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.OpenApp -> {
-                val ok = deviceActions.openAppByName(action.appName)
-                statusLog = if (ok) "Opening ${action.appName}." else "App '${action.appName}' not found."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.SearchContacts -> {
-                val hits = contacts.filter { it.name.contains(action.query, true) || it.phone.contains(action.query) }
-                statusLog = if (hits.isEmpty()) "No contact matched ${action.query}." else "Found ${hits.first().name}: ${hits.first().phone}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.CallTarget -> {
-                val match = contacts.firstOrNull { it.name.contains(action.target, true) }
-                val phone = match?.phone ?: action.target
-                repo.placeCall(phone)
-                statusLog = "Calling ${match?.name ?: phone}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.SendSmsTo -> {
-                val match = contacts.firstOrNull { it.name.contains(action.recipient, true) }
-                if (match == null || match.phone.isBlank()) {
-                    statusLog = "No phone number found for ${action.recipient}"
-                    onSpeak(statusLog)
-                } else {
-                    scope.launch {
-                        val draft = MessageComposer.generate(match.name, action.description, "SMS", "Friendly", geminiKey)
-                        val ok = repo.sendSms(match.phone, draft.body)
-                        statusLog = if (ok) "Sent SMS to ${match.name}: ${draft.body}" else "SMS permission required."
-                        onSpeak(statusLog)
-                    }
-                }
-            }
-            is ParsedVoiceAction.SendEmailTo -> {
-                val match = contacts.firstOrNull { it.name.contains(action.recipient, true) }
-                val email = match?.email.orEmpty().ifBlank { action.recipient }
-                scope.launch {
-                    val draft = MessageComposer.generate(match?.name ?: email, action.description, "Email", "Professional", geminiKey)
-                    repo.launchEmailIntent(email, draft.subject, draft.body)
-                    statusLog = "Opened email draft to $email"
-                }
-            }
-            is ParsedVoiceAction.SearchFiles -> {
-                val found = if (action.query.isBlank()) repo.listStorageFiles(currentDir) else repo.searchStorageFiles(action.query)
-                files = found
-                selectedTab = 4
-                statusLog = "Found ${found.size} file(s) matching '${action.query}'."
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.ReadFile -> {
-                val match = repo.searchStorageFiles(action.fileName, limit = 1).firstOrNull()
-                statusLog = if (match != null) repo.readStorageFile(match.path, 500) else "File not found."
-                onSpeak(statusLog.take(200))
-            }
-            is ParsedVoiceAction.WriteFile -> {
-                val saved = repo.writeStorageFile(action.fileName, action.content)
-                if (saved != null) {
-                    files = repo.listStorageFiles(currentDir)
-                    statusLog = "Saved file: ${saved.absolutePath}"
-                } else {
-                    statusLog = "Grant All Files Access first."
-                }
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.DeleteFile -> {
-                val match = repo.searchStorageFiles(action.fileName, limit = 1).firstOrNull()
-                val ok = match != null && repo.deleteStorageFile(match.path)
-                if (ok) files = repo.listStorageFiles(currentDir)
-                statusLog = if (ok) "Deleted ${match?.name}" else "Could not delete ${action.fileName}"
-                onSpeak(statusLog)
-            }
-            is ParsedVoiceAction.AskAssistant -> {
-                scope.launch {
-                    val ctx = buildString {
-                        appendLine(buildBriefingSummary())
-                        appendLine("Open tasks: ${tasks.filter { !it.done }.joinToString { it.title }}")
-                        appendLine("Notes: ${notes.joinToString { it.text }}")
-                        appendLine("Recent important SMS: ${messages.take(3).joinToString(" | ") { "${it.sms.senderName}: ${it.sms.body}" }}")
-                    }
-                    val answer = MessageComposer.askGeminiWithContext(action.query, ctx, geminiKey)
-                    statusLog = answer
-                    onSpeak(answer.take(220))
-                }
-            }
+        if (!spoken.isNullOrBlank()) {
+            commandInput = spoken
+            handleCommand(spoken)
         }
     }
 
@@ -407,8 +485,9 @@ fun AssistantApp(
                     singleLine = true
                 )
                 Button(onClick = {
-                    handleCommand(commandInput)
+                    val cmd = commandInput
                     commandInput = ""
+                    handleCommand(cmd)
                 }) { Text("Run") }
             }
 
@@ -416,11 +495,12 @@ fun AssistantApp(
 
             ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 0.dp) {
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Briefing") })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Messages") })
-                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Contacts") })
-                Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Compose") })
-                Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("Files") })
-                Tab(selected = selectedTab == 5, onClick = { selectedTab = 5 }, text = { Text("Health") })
+                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Mail") })
+                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Messages") })
+                Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Contacts") })
+                Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("Compose") })
+                Tab(selected = selectedTab == 5, onClick = { selectedTab = 5 }, text = { Text("Files") })
+                Tab(selected = selectedTab == 6, onClick = { selectedTab = 6 }, text = { Text("Health") })
             }
 
             Spacer(Modifier.height(8.dp))
@@ -437,15 +517,26 @@ fun AssistantApp(
                     onDeleteTask = { tasks = memory.deleteTask(it) },
                     onAddNote = { notes = memory.addNote(it) }
                 )
-                1 -> MessagesTab(messages)
-                2 -> ContactsTab(
+                1 -> MailTab(
+                    gmailAddress = gmailAddress,
+                    gmailAppPassword = gmailAppPassword,
+                    emails = emails,
+                    onConnectAndSync = { email, pw ->
+                        gmailAddress = email
+                        gmailAppPassword = pw
+                        memory.saveGmailCredentials(email, pw)
+                        syncEmails()
+                    }
+                )
+                2 -> MessagesTab(messages)
+                3 -> ContactsTab(
                     contacts = contacts,
                     onCall = { repo.placeCall(it.phone) },
                     onSaveContact = { name, phone, email ->
                         if (repo.savePhoneContact(name, phone, email)) syncAll()
                     }
                 )
-                3 -> ComposeTab(
+                4 -> ComposeTab(
                     geminiKey = geminiKey,
                     onGeminiKeyChange = {
                         geminiKey = it
@@ -455,9 +546,18 @@ fun AssistantApp(
                     onSendSms = { phone, body ->
                         statusLog = if (repo.sendSms(phone, body)) "SMS sent to $phone" else "SMS failed"
                     },
-                    onSendEmail = { to, subj, body -> repo.launchEmailIntent(to, subj, body) }
+                    onSendEmail = { to, subj, body ->
+                        if (gmailAddress.isNotBlank() && gmailAppPassword.isNotBlank()) {
+                            scope.launch {
+                                val res = GmailClient.sendEmail(gmailAddress, gmailAppPassword, to, subj, body)
+                                statusLog = res.getOrElse { "SMTP error: ${it.message}" }
+                            }
+                        } else {
+                            repo.launchEmailIntent(to, subj, body)
+                        }
+                    }
                 )
-                4 -> FilesTab(
+                5 -> FilesTab(
                     storageGranted = storageGranted,
                     currentDir = currentDir,
                     files = files,
@@ -484,7 +584,7 @@ fun AssistantApp(
                         }
                     }
                 )
-                5 -> HealthTab(
+                6 -> HealthTab(
                     waterGlasses = waterGlasses,
                     waterGoal = health.getWaterGoal(),
                     stepsToday = stepsToday,
@@ -504,6 +604,42 @@ fun AssistantApp(
                         if (emergencyPair.second.isNotBlank()) repo.placeCall(emergencyPair.second)
                     }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun MailTab(
+    gmailAddress: String,
+    gmailAppPassword: String,
+    emails: List<ScoredEmail>,
+    onConnectAndSync: (String, String) -> Unit
+) {
+    var emailInput by remember { mutableStateOf(gmailAddress) }
+    var pwInput by remember { mutableStateOf(gmailAppPassword) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value = emailInput, onValueChange = { emailInput = it }, label = { Text("Gmail Address") }, modifier = Modifier.weight(1f), singleLine = true)
+            OutlinedTextField(value = pwInput, onValueChange = { pwInput = it }, label = { Text("16-char App Password") }, modifier = Modifier.weight(1f), singleLine = true)
+        }
+        Button(onClick = { onConnectAndSync(emailInput, pwInput) }) { Text("Sync Gmail Inbox") }
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(emails) { item ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("[${item.priority} ${item.score}/100] ${item.email.subject}", style = MaterialTheme.typography.titleSmall)
+                        Text("From: ${item.email.from}", style = MaterialTheme.typography.bodySmall)
+                        if (item.email.preview.isNotBlank()) {
+                            Text(item.email.preview, style = MaterialTheme.typography.bodyMedium, maxLines = 3)
+                        }
+                        if (item.reasons.isNotEmpty()) {
+                            Text(item.reasons.joinToString(" • "), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
             }
         }
     }

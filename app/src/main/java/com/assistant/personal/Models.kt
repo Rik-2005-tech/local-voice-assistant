@@ -24,6 +24,22 @@ data class ScoredSms(
     val reasons: List<String>
 )
 
+data class EmailItem(
+    val id: String,
+    val from: String,
+    val subject: String,
+    val date: String,
+    val preview: String,
+    val isUnread: Boolean
+)
+
+data class ScoredEmail(
+    val email: EmailItem,
+    val score: Int,
+    val priority: String,
+    val reasons: List<String>
+)
+
 data class GeneratedDraft(
     val subject: String,
     val body: String,

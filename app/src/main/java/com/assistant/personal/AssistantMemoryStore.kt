@@ -13,6 +13,19 @@ class AssistantMemoryStore(context: Context) {
         prefs.edit().putString("gemini_api_key", key.trim()).apply()
     }
 
+    fun getGmailCredentials(): Pair<String, String> {
+        val email = prefs.getString("gmail_address", "") ?: ""
+        val pw = prefs.getString("gmail_app_password", "") ?: ""
+        return email to pw
+    }
+
+    fun saveGmailCredentials(email: String, appPassword: String) {
+        prefs.edit()
+            .putString("gmail_address", email.trim())
+            .putString("gmail_app_password", appPassword.filterNot { it.isWhitespace() })
+            .apply()
+    }
+
     fun isMonitorEnabled(): Boolean = prefs.getBoolean("monitor_enabled", true)
 
     fun setMonitorEnabled(enabled: Boolean) {
@@ -56,6 +69,16 @@ class AssistantMemoryStore(context: Context) {
         val updated = loadTasks().map { if (it.id == id) it.copy(done = !it.done) else it }
         saveTasks(updated)
         return updated
+    }
+
+    fun completeTaskByTitle(query: String): Pair<List<TaskItem>, String?> {
+        val tasks = loadTasks()
+        val q = query.trim().lowercase()
+        val target = tasks.firstOrNull { !it.done && (q.isBlank() || it.title.lowercase().contains(q)) }
+            ?: return tasks to null
+        val updated = tasks.map { if (it.id == target.id) it.copy(done = true) else it }
+        saveTasks(updated)
+        return updated to target.title
     }
 
     fun deleteTask(id: String): List<TaskItem> {

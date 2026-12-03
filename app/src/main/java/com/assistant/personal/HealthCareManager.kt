@@ -85,6 +85,20 @@ class HealthCareManager(context: Context) {
         return updated
     }
 
+    fun markMedicationTakenByName(query: String): Pair<List<MedicationItem>, String?> {
+        val meds = loadMedications()
+        val q = query.trim().lowercase()
+        val target = if (q.isBlank()) {
+            meds.firstOrNull { !it.takenToday }
+        } else {
+            meds.firstOrNull { it.name.lowercase().contains(q) }
+        } ?: return meds to null
+
+        val updated = meds.map { if (it.id == target.id) it.copy(takenToday = true) else it }
+        saveMedications(updated)
+        return updated to target.name
+    }
+
     fun deleteMedication(id: String): List<MedicationItem> {
         val updated = loadMedications().filterNot { it.id == id }
         saveMedications(updated)
