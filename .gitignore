@@ -1,0 +1,27 @@
+# Build outputs
+app/build/
+build/
+*.apk
+*.aab
+
+# Gradle
+.gradle/
+gradle/
+!gradle/wrapper/gradle-wrapper.jar
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Signing / secrets
+*.keystore
+*.jks
+auth_config.json
+assistant.keystore
+
+# Misc
+__pycache__/
+*.zip
+.DS_Store
